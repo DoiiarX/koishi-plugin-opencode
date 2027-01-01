@@ -1,3 +1,4 @@
+import { SubagentSessionTracker } from './subagent'
 declare module 'koishi' {
   interface Events {
     'opencode/error'(sessionId: string, error: any): void
@@ -109,6 +110,7 @@ interface SessionState {
 }
 
 const activeSessions = new Map<string, SessionState>()
+const subagentTracker = new SubagentSessionTracker()
 const messageIdToSessionKey = new Map<string, string>()
 
 // refer: https://github.com/anomalyco/opencode/blob/dev/packages/sdk/js/src/gen/types.gen.ts
@@ -578,6 +580,7 @@ export function apply(ctx: Context, config: Config) {
             messageIdToSessionKey.delete(state.opencodeMessageId)
           }
           activeSessions.delete(sessionKey)
+          subagentTracker.cleanupForParent(opencodeSession.id)
         }
 
       } catch (error) {
@@ -593,6 +596,7 @@ export function apply(ctx: Context, config: Config) {
           messageIdToSessionKey.delete(state.opencodeMessageId)
         }
         activeSessions.delete(sessionKey)
+          subagentTracker.cleanupForParent(opencodeSession.id)
 
         await chatbotSession.send(`❌ OpenCode 错误: ${errorMsg}`)
       }
@@ -978,16 +982,29 @@ async function setupEventStream(client: any, ctx: Context, config: Config) {
         switch (event.type) {
           case 'session.created':
             if (event.properties.info?.id) {
-              ctx.logger.info(`会话创建: ${event.properties.info.id}`)
+              const parentId = event.properties.info?.parentID || event.properties.info?.parentId
+              if (parentId) {
+                subagentTracker.registerChildSession(event.properties.info.id, parentId)
+                ctx.logger.info(`子会话创建: ${event.properties.info.id} (parent: ${parentId})`)
+              } else {
+                ctx.logger.info(`会话创建: ${event.properties.info.id}`)
+              }
             }
             break
           case 'session.deleted':
             if (event.properties.info?.id) {
+              subagentTracker.unregisterSession(event.properties.info.id)
               ctx.logger.info(`会话删除: ${event.properties.info.id}`)
             }
             break
-          case 'session.updated':
+          case 'session.updated': {
+            const updatedId = event.properties.info?.id
+            const updatedParentId = event.properties.info?.parentID || event.properties.info?.parentId
+            if (updatedId && updatedParentId) {
+              subagentTracker.registerChildSession(updatedId, updatedParentId)
+            }
             break
+          }
           case 'message.part.updated':
             await handlePartUpdated(ctx, event, config)
             break
@@ -1047,14 +1064,17 @@ async function handlePartUpdated(ctx: Context, event: any, config: Config) {
   let sessionKey: string | undefined
   let sessionState: SessionState | undefined
 
-  // Method 1: Lookup by Session ID
+  // Method 1: Lookup by Session ID (including subagent -> parent resolution)
   if (sessionId) {
-    for (const [key, state] of Array.from(activeSessions.entries())) {
-      if (state.sessionId === sessionId) {
-        sessionKey = key
-        sessionState = state
-        break
+    const resolved = subagentTracker.resolveActiveSession(activeSessions, sessionId)
+    if (resolved) {
+      if (resolved.isSubagent) {
+        resolved.state.lastActivity = Date.now()
+        ctx.logger.debug(`Subagent part update for ${sessionId} refreshed parent session ${resolved.state.sessionId}`)
+        return
       }
+      sessionKey = resolved.key
+      sessionState = resolved.state
     }
   }
 
@@ -1503,16 +1523,15 @@ async function handleSessionStatus(ctx: Context, event: any) {
   const status = event.properties.status?.type || 'unknown'
   const sessionId = event.properties.sessionID || event.properties.info?.id
 
-  let sessionKey: string | undefined
-  let sessionState: SessionState | undefined
-
-  for (const [key, state] of Array.from(activeSessions.entries())) {
-    if (state.sessionId === sessionId) {
-      sessionKey = key
-      sessionState = state
-      break
-    }
+  const resolved = subagentTracker.resolveActiveSession(activeSessions, sessionId)
+  if (resolved?.isSubagent) {
+    resolved.state.lastActivity = Date.now()
+    ctx.logger.debug(`Subagent session ${sessionId} status ${status} refreshed parent session ${resolved.state.sessionId}`)
+    return
   }
+
+  const sessionKey = resolved?.key
+  const sessionState = resolved?.state
 
   if (!sessionState) {
     ctx.logger.warn(`No active session found for status update: ${sessionId} event.properties: ${JSON.stringify(event.properties)}`)
@@ -1547,13 +1566,14 @@ async function handleMessageUpdated(ctx: Context, event: any) {
     // Find session and update role map
     const sessionId = event.properties.sessionID || event.properties.info?.sessionID
     if (sessionId) {
-      for (const state of Array.from(activeSessions.values())) {
-        if (state.sessionId === sessionId) {
-          if (!state.messageRoles) {
-            state.messageRoles = new Map()
+      const resolved = subagentTracker.resolveActiveSession(activeSessions, sessionId)
+      if (resolved) {
+        resolved.state.lastActivity = Date.now()
+        if (!resolved.isSubagent) {
+          if (!resolved.state.messageRoles) {
+            resolved.state.messageRoles = new Map()
           }
-          state.messageRoles.set(msgId, role)
-          break
+          resolved.state.messageRoles.set(msgId, role)
         }
       }
     }
@@ -1563,16 +1583,15 @@ async function handleMessageUpdated(ctx: Context, event: any) {
 async function handleSessionError(ctx: Context, event: any) {
   const sessionId = event.properties.sessionID || event.properties.info?.id
 
-  let sessionKey: string | undefined
-  let sessionState: SessionState | undefined
-
-  for (const [key, state] of Array.from(activeSessions.entries())) {
-    if (state.sessionId === sessionId) {
-      sessionKey = key
-      sessionState = state
-      break
-    }
+  const resolved = subagentTracker.resolveActiveSession(activeSessions, sessionId)
+  if (resolved?.isSubagent) {
+    resolved.state.lastActivity = Date.now()
+    ctx.logger.warn(`Subagent session ${sessionId} error (parent: ${resolved.state.sessionId}): ${JSON.stringify(event.properties.error)}`)
+    return
   }
+
+  const sessionKey = resolved?.key
+  const sessionState = resolved?.state
 
   if (!sessionState) {
     ctx.logger.warn(`No active session found for error: ${sessionId}`)
